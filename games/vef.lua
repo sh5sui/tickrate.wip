@@ -1080,7 +1080,711 @@ local function CreateHitboxExtender(initialSize)
 	return Extender
 end
 
+local function IsFiniteVector(Vec)
+    local Mag = Vec.Magnitude
+    return Mag == Mag and Mag < math.huge
+end
+
+-- Pure. Steps a ball forward (studs, seconds) and returns the time, position and distance of the step
+-- closest to Origin within MaxTime, plus whether it bounced. Model fields:
+--   AccelY       vertical acceleration (negative = falling)
+--   Decel        horizontal slowing along the flight, studs/s^2 (>= 0)
+--   Omega        horizontal turn rate in radians/s (the curve of a curled shot); positive turns the
+--                velocity from +X towards +Z
+--   DipStart     optional, time from which DipAccel (negative) is added: a ball that flies straight, then dips
+--   FloorY       optional ground height for the ball centre; with Restitution the ball bounces off it
+local function PredictClosestApproach(BallPos, BallVel, Model, Origin, MaxTime, Step)
+    local Pos, Vel = BallPos, BallVel
+    local BestT, BestPos, BestDist = 0, BallPos, (BallPos - Origin).Magnitude
+    local Bounced = false
+    local Cos, Sin = math.cos(Model.Omega * Step), math.sin(Model.Omega * Step)
+    local T = 0
+    while T < MaxTime do
+        T += Step
+        local AccelY = Model.AccelY
+        if Model.DipStart and T > Model.DipStart then
+            AccelY += Model.DipAccel
+        end
+        local PrevVel = Vel
+        local Vx = Vel.X * Cos - Vel.Z * Sin
+        local Vz = Vel.X * Sin + Vel.Z * Cos
+        local Speed = math.sqrt(Vx * Vx + Vz * Vz)
+        if Speed > 1e-6 then
+            local Scale = math.max(Speed - Model.Decel * Step, 0) / Speed
+            Vx *= Scale
+            Vz *= Scale
+        end
+        Vel = Vector3.new(Vx, Vel.Y + AccelY * Step, Vz)
+        Pos = Pos + (PrevVel + Vel) * (0.5 * Step)
+        if Model.FloorY and Model.Restitution and Pos.Y < Model.FloorY and Vel.Y < 0 then
+            Pos = Vector3.new(Pos.X, Model.FloorY + (Model.FloorY - Pos.Y) * Model.Restitution, Pos.Z)
+            Vel = Vector3.new(Vel.X, -Vel.Y * Model.Restitution, Vel.Z)
+            Bounced = true
+        end
+        local Dist = (Pos - Origin).Magnitude
+        if Dist < BestDist then
+            BestT, BestPos, BestDist = T, Pos, Dist
+        end
+    end
+    return BestT, BestPos, BestDist, Bounced
+end
+
+-- Pure. The slowing part of a measured horizontal acceleration along the flight direction, as a number
+-- >= 0, capped at 80% of the speed over Horizon seconds. Measured speed-ups and sideways pushes were
+-- noise in the logs; the sideways part is handled as a turn rate instead.
+local function DragDecel(Accel, Vel, Horizon)
+    local Flat = Vector3.new(Vel.X, 0, Vel.Z)
+    local Speed = Flat.Magnitude
+    if Speed <= 0.01 then
+        return 0
+    end
+    local Along = Vector3.new(Accel.X, 0, Accel.Z):Dot(Flat.Unit)
+    return math.clamp(-Along, 0, 0.8 * Speed / Horizon)
+end
+
+-- Pure. Offset is (ball point - keeper root). RightAxis is a flat unit vector (screen right).
+-- Returns "High" or "Low", and "Left", "Right" or nil for the middle of the net.
+local function ChooseDive(Offset, RightAxis, HighOffset, MiddleBand, Invert)
+    local Lateral = Offset:Dot(RightAxis)
+    if Invert then
+        Lateral = -Lateral
+    end
+    local Side = nil
+    if Lateral > MiddleBand then
+        Side = "Right"
+    elseif Lateral < -MiddleBand then
+        Side = "Left"
+    end
+    local Height = (Offset.Y >= HighOffset) and "High" or "Low"
+    return Height, Side
+end
+
+local function CreateAutoDive()
+    local env = (getgenv and getgenv()) or shared
+    if type(env._AUTODIVE_CLEANUP) == "function" then
+        pcall(env._AUTODIVE_CLEANUP)
+    end
+
+    local UserInputService = game:GetService("UserInputService")
+    local VirtualInputManager = nil
+    pcall(function()
+        VirtualInputManager = game:GetService("VirtualInputManager")
+    end)
+
+    local CONFIG = {
+        -- Given by Sahil JB
+        ToolName = "Save",
+        Keys = {High = "E", Low = "C", Left = "A", Right = "D", Catch = "R", Jump = "Space"},
+        -- Taken from the existing chase() code in this script
+        BallsFolderName = "Balls",
+        -- Fixed behaviour. "auto" catches close balls and dives for the rest, "dive" or "catch" force one.
+        Mode = "auto",
+        -- Ball counts as high when its predicted point is this far above the keeper root part
+        HighOffset = 1.0,
+        -- Flip if left and right come out swapped
+        InvertSides = false,
+        -- Prints the numbers behind every dive decision to the console
+        Debug = true,
+        -- Balls dip: they fly straight (measured accelY about 0) and start falling about 0.46 s before they
+        -- arrive, then fall at about -95 studs/s^2. Both start values are fitted from Sahil JB's console
+        -- logs (refit 0.44 to 0.47 s, falling balls read -91 to -100) and are re-learned from live balls.
+        DipModel = true,
+        DipTimeToGo = 0.46,
+        FallAccel = -95,
+        -- Measured accelY above DipDetectAccel = not falling yet, below DipOnsetAccel = falling
+        DipDetectAccel = -30,
+        -- A straight ball with less time left than this is not a dipper (dips were first seen at T 0.32 to 0.48)
+        DipMinT = 0.30,
+        DipOnsetAccel = -60,
+        -- Hardcoded from Sahil JB's last slider value, read back from his console logs
+        Reach = 14.6,
+        -- Seconds the ball should arrive after the dive becomes visible. In the clip a dive stays airborne
+        -- about 0.55 s (first airborne frame to lying on the ground), and the keeper only reaches the
+        -- ball in the first half of that, so the lead is the delay before the dive shows plus this.
+        DiveArrival = 0.30,
+        -- Curl of a shot, measured as a horizontal turn rate; clamp in radians/s
+        MaxTurn = 6,
+        -- Predicted arrival times in the logs ran about 8% early (actual/predicted T averaged 1.10)
+        TimeScale = 1.08,
+        -- Ground bounce: starting value only, re-learned from live bounces. Uncalibrated.
+        Restitution = 0.7,
+        -- A ball must be tracked this long (seconds) before it can trigger a dive, so its curve can be measured
+        MinTrackAge = 0.12,
+        -- Uncalibrated timing and range values, tune in game
+        -- Latency added to the lead as ping * PingFactor. Lowered from 2 to 1 after dives started too
+        -- early; 2 would assume Player:GetNetworkPing() is one way.
+        PingFactor = 1,
+        MaxDetect = 120,
+        PredictHorizon = 1.0,
+        PredictStep = 1 / 60,
+        MiddleBand = 1.5,
+        -- A jump-catch is only used when the ball passes inside CatchReach, within CatchLateral of the
+        -- body sideways, and between these heights relative to the keeper root part. Anything else dives.
+        CatchReach = 4.5,
+        CatchLateral = 2.0,
+        CatchMinOffsetY = -0.5,
+        CatchMaxOffsetY = 4.0,
+        CatchLead = 0.25,
+        SideLeadIn = 0.06,
+        TapHold = 0.08,
+        SideHold = 0.12,
+        CatchJumpToR = 0.08,
+        CatchHold = 0.2,
+        -- Global pause after any dive, and how long the same shot is ignored after we acted on it
+        Cooldown = 0.35,
+        BallCooldown = 1.2,
+        -- A dive for a ball arriving sooner than this is pointless, the keeper cannot get there
+        MinDiveT = 0.08,
+        -- Assumption from Sahil JB's description: a proper high dive is a jump followed by the dive key.
+        -- Set HighDiveJump = false to press the high dive key from the ground instead.
+        HighDiveJump = true,
+        JumpTap = 0.04,
+        HighJumpDelay = 0.10,
+        FolderRetry = 2,
+    }
+
+    -- Windows virtual-key codes, only used if VirtualInputManager is unavailable and keypress exists
+    local VK = {A = 0x41, C = 0x43, D = 0x44, E = 0x45, R = 0x52, Space = 0x20}
+
+    local Settings = {
+        MinSpeed = 35,
+    }
+
+    local FloorParams = RaycastParams.new()
+    FloorParams.FilterType = Enum.RaycastFilterType.Exclude
+
+    local LastSkipPrint = -math.huge
+    local Learned = {DipTimeToGo = CONFIG.DipTimeToGo, FallAccel = CONFIG.FallAccel, Restitution = CONFIG.Restitution}
+
+    local Tracks = setmetatable({}, {__mode = "k"})
+
+    local Self = {Enabled = false}
+    local Alive = true
+    local Busy = false
+    local NextAllowed = 0
+    local WindowFocused = true
+    local Held = {}
+    local ForcedMoveConn = nil
+    local Conns = {}
+    local BallsFolder = nil
+    local LastFolderTry = -math.huge
+    local WarnedNoFolder = false
+    local WarnedNoInput = false
+
+    local function Live()
+        return Alive and Self.Enabled
+    end
+
+    local function SendKey(Name, Down)
+        local Code = Enum.KeyCode[Name]
+        if VirtualInputManager and Code then
+            local Ok = pcall(function()
+                VirtualInputManager:SendKeyEvent(Down, Code, false, game)
+            end)
+            if Ok then
+                return true
+            end
+        end
+        local Fn
+        if Down then
+            Fn = keypress
+        else
+            Fn = keyrelease
+        end
+        if type(Fn) == "function" and VK[Name] then
+            return (pcall(Fn, VK[Name]))
+        end
+        return false
+    end
+
+    local function PressKey(Name)
+        if SendKey(Name, true) then
+            Held[Name] = true
+            return true
+        end
+        if not WarnedNoInput then
+            WarnedNoInput = true
+            ui.notify("Normal", "autodive: could not send key input (VirtualInputManager and keypress both failed)", 6)
+        end
+        return false
+    end
+
+    local function ReleaseKey(Name)
+        Held[Name] = nil
+        SendKey(Name, false)
+    end
+
+    local function StopForcedMove()
+        if ForcedMoveConn then
+            pcall(function() ForcedMoveConn:Disconnect() end)
+            ForcedMoveConn = nil
+        end
+    end
+
+    local function ReleaseAll()
+        StopForcedMove()
+        for Name in pairs(Held) do
+            ReleaseKey(Name)
+        end
+    end
+
+    -- Backup for the A/D key: some games read the dive side from Humanoid.MoveDirection, which a
+    -- simulated key may not reach. Pushes the move direction camera-relative for the dive window.
+    local function StartForcedMove(Sign)
+        StopForcedMove()
+        ForcedMoveConn = RunService.RenderStepped:Connect(function()
+            local Char = players.LocalPlayer.Character
+            local Hum = Char and Char:FindFirstChildOfClass("Humanoid")
+            if Hum then
+                Hum:Move(Vector3.new(Sign, 0, 0), true)
+            end
+        end)
+    end
+
+    local function ExtractBallPart(Item)
+        if not Item then return nil end
+        if Item:IsA("BasePart") then return Item end
+        if Item:IsA("Model") then
+            return Item.PrimaryPart or Item:FindFirstChildWhichIsA("BasePart")
+        end
+        return nil
+    end
+
+    -- Per-ball motion record. Velocity comes from the ball's reported AssemblyLinearVelocity, or from
+    -- its position changes when the game moves it without physics (reported speed under 1).
+    -- Vertical acceleration is measured from velocity changes, never assumed.
+    local function TrackBall(Ball, Reported, Pos, Now)
+        local Rec = Tracks[Ball]
+        if not Rec or Now - Rec.Seen > 0.25 or (Pos - Rec.Pos).Magnitude > 100 then
+            Rec = {
+                Born = Now, Seen = Now, Pos = Pos, PosTime = Now, Derived = Vector3.zero,
+                Velocity = Reported, VelAnchor = Reported, VelTime = Now, AccelY = 0, Accel = Vector3.zero,
+                Omega = 0,
+            }
+            Tracks[Ball] = Rec
+            return Rec
+        end
+        Rec.Seen = Now
+
+        if (Pos - Rec.Pos).Magnitude > 1e-3 then
+            local Dp = Now - Rec.PosTime
+            if Dp > 0.003 then
+                Rec.Derived = Rec.Derived:Lerp((Pos - Rec.Pos) / Dp, 0.5)
+            end
+            Rec.Pos, Rec.PosTime = Pos, Now
+        elseif Now - Rec.PosTime > 0.1 then
+            Rec.Derived = Vector3.zero
+        end
+
+        local UsingReported = Reported.Magnitude >= 1
+        local Vel = UsingReported and Reported or Rec.Derived
+        if (Vel - Rec.VelAnchor).Magnitude > 1e-3 then
+            local Dt = Now - Rec.VelTime
+            if Dt > 0.004 and Dt < 0.25 then
+                local Raw = (Vel - Rec.VelAnchor) / Dt
+                local G = workspace.Gravity
+                if Raw.Magnitude <= 2 * G then
+                    local Blended = Rec.Accel:Lerp(Raw, 0.25)
+                    Rec.Accel = Vector3.new(Blended.X, math.clamp(Blended.Y, -G, 0), Blended.Z)
+                    Rec.AccelY = Rec.Accel.Y
+                elseif UsingReported then
+                    -- Kick or bounce: a new flight starts, measure it fresh
+                    if Rec.VelAnchor.Y < -5 and Vel.Y > 3 then
+                        local E = Vel.Y / -Rec.VelAnchor.Y
+                        if E >= 0.15 and E <= 1.1 then
+                            Learned.Restitution = Learned.Restitution + (E - Learned.Restitution) * 0.3
+                        end
+                    end
+                    Rec.Born = Now
+                    Rec.Accel = Vector3.zero
+                    Rec.AccelY = 0
+                    Rec.Omega = 0
+                    Rec.RefTheta = nil
+                    Rec.Straight = nil
+                    Rec.DipSeen = nil
+                end
+            end
+            Rec.VelAnchor = Vel
+            Rec.VelTime = Now
+        end
+        Rec.Velocity = Vel
+
+        -- Curve: average turn rate of the horizontal velocity since 0.05 s after the shot began
+        local Flat = Vector3.new(Vel.X, 0, Vel.Z)
+        if Flat.Magnitude >= 5 then
+            local Theta = math.atan2(Flat.Z, Flat.X)
+            if not Rec.RefTheta then
+                if Now - Rec.Born >= 0.05 then
+                    Rec.RefTheta, Rec.RefTime = Theta, Now
+                end
+            else
+                local Span = Now - Rec.RefTime
+                if Span >= 0.07 then
+                    local Delta = (Theta - Rec.RefTheta + math.pi) % (2 * math.pi) - math.pi
+                    Rec.Omega = math.clamp(Delta / Span, -CONFIG.MaxTurn, CONFIG.MaxTurn)
+                end
+            end
+        end
+        return Rec
+    end
+
+    -- Learns the dip from live balls and reports how each dive prediction turned out.
+    local function ObserveBall(Rec, BallPos, Root, Now)
+        if Rec.AccelY < CONFIG.DipOnsetAccel then
+            Learned.FallAccel = math.clamp(
+                Learned.FallAccel + (Rec.AccelY - Learned.FallAccel) * 0.05, -workspace.Gravity, CONFIG.DipOnsetAccel
+            )
+            if Rec.Straight and not Rec.DipSeen and Root then
+                Rec.DipSeen = true
+                local T0, _, D0 = PredictClosestApproach(
+                    BallPos, Rec.Velocity, {AccelY = 0, Decel = 0, Omega = 0}, Root.Position, 1.5, CONFIG.PredictStep
+                )
+                if T0 >= 0.15 and T0 <= 1.2 and D0 <= CONFIG.Reach * 1.5
+                    and Rec.Velocity.Magnitude >= Settings.MinSpeed then
+                    if CONFIG.Debug then
+                        print(string.format(
+                            "[autodive] dip onset at T=%.2f | model dipTimeToGo=%.2f fallAccel=%.0f",
+                            T0, Learned.DipTimeToGo, Learned.FallAccel
+                        ))
+                    end
+                end
+            end
+        elseif Rec.AccelY > CONFIG.DipDetectAccel and Now - Rec.Born >= 0.15 then
+            Rec.Straight = true
+        end
+
+        local P = Rec.Pending
+        if P then
+            -- Measured against the keeper's position at decision time, the same point the prediction used
+            local D = (BallPos - P.RootPos).Magnitude
+            if D < P.MinDist then
+                P.MinDist = D
+                P.MinAt = Now
+                P.ActualY = BallPos.Y - P.RootPos.Y
+                P.ActualLat = (BallPos - P.RootPos):Dot(P.Right)
+            end
+            local Passed = D > P.MinDist + 1.5
+            if Passed or Now - P.At > 2 then
+                Rec.Pending = nil
+                local ActualT = P.MinAt - P.At
+                if CONFIG.Debug then
+                    print(string.format(
+                        "[autodive] result (%s): offsetY pred=%.1f actual=%.1f | lateral pred=%.1f actual=%.1f | T pred=%.2f actual=%.2f | dist pred=%.1f actual=%.1f",
+                        P.Kind, P.PredY, P.ActualY or 0, P.PredLat, P.ActualLat or 0, P.PredT, ActualT, P.PredDist, P.MinDist
+                    ))
+                end
+                -- Only learn from shots nobody touched after the decision (no kick or bounce reset)
+                local Clean = Passed and Rec.Born <= P.At and P.MinDist <= P.PredDist + 6
+                if Clean and P.FullDip and P.ActualY then
+                    local Drop = P.StraightY - P.ActualY
+                    local DipLen = 0
+                    if Drop > 0 then
+                        DipLen = math.sqrt(2 * Drop / math.abs(Learned.FallAccel))
+                    end
+                    Learned.DipTimeToGo = math.clamp(Learned.DipTimeToGo + (DipLen - Learned.DipTimeToGo) * 0.25, 0.2, 0.9)
+                end
+                if CONFIG.Debug and Clean then
+                    print(string.format(
+                        "[autodive] model: dipTimeToGo=%.2f fallAccel=%.0f bounceE=%.2f",
+                        Learned.DipTimeToGo, Learned.FallAccel, Learned.Restitution
+                    ))
+                end
+            end
+        end
+    end
+
+    local function ResolveBallsFolder(Now)
+        if BallsFolder and BallsFolder.Parent then
+            return BallsFolder
+        end
+        if Now - LastFolderTry < CONFIG.FolderRetry then
+            return nil
+        end
+        LastFolderTry = Now
+        BallsFolder = workspace:FindFirstChild(CONFIG.BallsFolderName, true)
+        if BallsFolder then
+            WarnedNoFolder = false
+        elseif not WarnedNoFolder then
+            WarnedNoFolder = true
+            ui.notify("Normal", "autodive: no '" .. CONFIG.BallsFolderName .. "' folder found in workspace", 6)
+        end
+        return BallsFolder
+    end
+
+    local function RunDive(Height, Side)
+        local HeightKey = CONFIG.Keys[Height]
+        local SideKey = Side and CONFIG.Keys[Side] or nil
+        if SideKey then
+            StartForcedMove(Side == "Right" and 1 or -1)
+            PressKey(SideKey)
+            task.wait(CONFIG.SideLeadIn)
+        end
+        if Live() and Height == "High" and CONFIG.HighDiveJump then
+            PressKey(CONFIG.Keys.Jump)
+            task.wait(CONFIG.JumpTap)
+            ReleaseKey(CONFIG.Keys.Jump)
+            task.wait(math.max(0, CONFIG.HighJumpDelay - CONFIG.JumpTap))
+        end
+        if Live() then
+            PressKey(HeightKey)
+            task.wait(CONFIG.TapHold)
+        end
+        ReleaseKey(HeightKey)
+        if SideKey then
+            task.wait(CONFIG.SideHold)
+            ReleaseKey(SideKey)
+            StopForcedMove()
+        end
+    end
+
+    local function RunCatch()
+        PressKey(CONFIG.Keys.Jump)
+        task.wait(CONFIG.CatchJumpToR)
+        if Live() then
+            PressKey(CONFIG.Keys.Catch)
+            task.wait(CONFIG.CatchHold)
+        end
+        ReleaseKey(CONFIG.Keys.Catch)
+        ReleaseKey(CONFIG.Keys.Jump)
+    end
+
+    local function Launch(Action, Height, Side)
+        Busy = true
+        NextAllowed = os.clock() + CONFIG.Cooldown
+        task.spawn(function()
+            pcall(function()
+                if Action == "catch" then
+                    RunCatch()
+                else
+                    RunDive(Height, Side)
+                end
+            end)
+            ReleaseAll()
+            Busy = false
+        end)
+    end
+
+    local function Tick()
+        if not Self.Enabled then return end
+        local Now = os.clock()
+        local Folder = ResolveBallsFolder(Now)
+        if not Folder then return end
+
+        local Character = players.LocalPlayer.Character
+        local Root = Character and Character:FindFirstChild("HumanoidRootPart")
+
+        -- Keep every ball's motion record current, even on cooldown or without the tool,
+        -- so a shot is already measured by the time it matters.
+        local Children = Folder:GetChildren()
+        for _, Child in ipairs(Children) do
+            local Ball = ExtractBallPart(Child)
+            if Ball then
+                local Vel = Ball.AssemblyLinearVelocity
+                local BallPos = Ball.Position
+                if IsFiniteVector(Vel) and IsFiniteVector(BallPos) then
+                    local Rec = TrackBall(Ball, Vel, BallPos, Now)
+                    ObserveBall(Rec, BallPos, Root, Now)
+                end
+            end
+        end
+
+        if Busy or not WindowFocused or Now < NextAllowed then return end
+        if UserInputService:GetFocusedTextBox() then return end
+
+        local Humanoid = Character and Character:FindFirstChildOfClass("Humanoid")
+        if not Humanoid or Humanoid.Health <= 0 or not Root then return end
+        if not Character:FindFirstChild(CONFIG.ToolName) then return end
+
+        local Cam = workspace.CurrentCamera
+        if not Cam then return end
+        local Right = Vector3.new(Cam.CFrame.RightVector.X, 0, Cam.CFrame.RightVector.Z)
+        if Right.Magnitude < 0.001 then return end
+        Right = Right.Unit
+
+        local Mode = CONFIG.Mode
+        local GateReach = (Mode == "catch") and CONFIG.CatchReach or CONFIG.Reach
+
+        -- Ground height under the keeper, so balls bounce in the prediction instead of passing through
+        local GroundY = nil
+        FloorParams.FilterDescendantsInstances = {Character, Folder}
+        local Ground = workspace:Raycast(Root.Position, Vector3.new(0, -100, 0), FloorParams)
+        if Ground then
+            GroundY = Ground.Position.Y
+        end
+
+        local BestT, BestPos, BestDist, BestAccel, BestSpeed, BestRec = math.huge, nil, math.huge, 0, 0, nil
+        local BestBounced = false
+        local BestStraightY, BestDipped = 0, false
+        local BestTRaw, BestFullDip = 0, false
+        local BestDecel, BestOmega = 0, 0
+        local NearMiss = math.huge
+        for _, Child in ipairs(Children) do
+            local Ball = ExtractBallPart(Child)
+            local Rec = Ball and Tracks[Ball]
+            if Rec and Now - Rec.Born >= CONFIG.MinTrackAge
+                and not (Rec.Acted and Now - Rec.Acted < CONFIG.BallCooldown) then
+                local Speed = Rec.Velocity.Magnitude
+                if Speed >= Settings.MinSpeed
+                    and (Ball.Position - Root.Position).Magnitude <= CONFIG.MaxDetect then
+                    local Model = {
+                        AccelY = Rec.Accel.Y,
+                        Decel = DragDecel(Rec.Accel, Rec.Velocity, CONFIG.PredictHorizon),
+                        Omega = Rec.Omega,
+                        FloorY = GroundY and (GroundY + Ball.Size.Y * 0.5) or nil,
+                        Restitution = Learned.Restitution,
+                    }
+                    local T, Pos, Dist, Bounced = PredictClosestApproach(
+                        Ball.Position, Rec.Velocity, Model, Root.Position, CONFIG.PredictHorizon, CONFIG.PredictStep
+                    )
+                    local StraightY, Dipped, FullDip = Pos.Y - Root.Position.Y, false, false
+                    if CONFIG.DipModel and Rec.AccelY > CONFIG.DipDetectAccel and T >= CONFIG.DipMinT then
+                        -- Still flying straight with the dip ahead of it: predict the fall, not a straight line.
+                        -- With less time left than a full dip, the fall starts now.
+                        FullDip = T > Learned.DipTimeToGo
+                        Model.DipStart = math.max(0, T - Learned.DipTimeToGo)
+                        Model.DipAccel = Learned.FallAccel
+                        T, Pos, Dist, Bounced = PredictClosestApproach(
+                            Ball.Position, Rec.Velocity, Model, Root.Position, CONFIG.PredictHorizon, CONFIG.PredictStep
+                        )
+                        Dipped = true
+                    end
+                    local TRaw = T
+                    T = T * CONFIG.TimeScale
+                    if T >= CONFIG.PredictStep then
+                        if Dist <= GateReach then
+                            if T < BestT then
+                                BestT, BestPos, BestDist, BestAccel, BestSpeed = T, Pos, Dist, Rec.AccelY, Speed
+                                BestRec = Rec
+                                BestStraightY, BestDipped = StraightY, Dipped
+                                BestTRaw, BestFullDip, BestBounced = TRaw, FullDip, Bounced
+                                BestDecel, BestOmega = Model.Decel, Rec.Omega
+                            end
+                        elseif Dist < NearMiss then
+                            NearMiss = Dist
+                        end
+                    end
+                end
+            end
+        end
+
+        if not BestPos then
+            if CONFIG.Debug and NearMiss <= GateReach * 1.5 and Now - LastSkipPrint > 0.5 then
+                LastSkipPrint = Now
+                print(string.format(
+                    "[autodive] skipped: ball passes %.1f studs away, reach is %.1f", NearMiss, GateReach
+                ))
+            end
+            return
+        end
+
+        local Offset = BestPos - Root.Position
+        local DoCatch
+        if Mode == "catch" then
+            DoCatch = true
+        elseif Mode == "dive" then
+            DoCatch = false
+        else
+            DoCatch = BestDist <= CONFIG.CatchReach
+                and math.abs(Offset:Dot(Right)) <= CONFIG.CatchLateral
+                and Offset.Y >= CONFIG.CatchMinOffsetY
+                and Offset.Y <= CONFIG.CatchMaxOffsetY
+        end
+
+        -- Time-to-arrival already follows ball speed (distance / speed). The lead is how long the
+        -- keeper needs: base wind-up, network latency, and the travel to the intercept point.
+        local Latency, PingMs = 0, 0
+        local PingOk, Ping = pcall(players.LocalPlayer.GetNetworkPing, players.LocalPlayer)
+        if PingOk and type(Ping) == "number" and Ping == Ping and Ping >= 0 and Ping < 1 then
+            Latency = Ping * CONFIG.PingFactor
+            PingMs = Ping * 1000
+        end
+        local Height, Side
+        if not DoCatch then
+            Height, Side = ChooseDive(Offset, Right, CONFIG.HighOffset, CONFIG.MiddleBand, CONFIG.InvertSides)
+        end
+
+        local Lead
+        if DoCatch then
+            Lead = CONFIG.CatchLead + Latency
+        else
+            -- Our own input time before the dive key goes down also counts against the lead
+            local InputDelay = (Side and CONFIG.SideLeadIn or 0)
+                + ((Height == "High" and CONFIG.HighDiveJump) and CONFIG.HighJumpDelay or 0)
+            Lead = CONFIG.DiveArrival + Latency + InputDelay
+        end
+        if BestT > Lead then return end
+        if not DoCatch and BestT < CONFIG.MinDiveT then return end
+
+        BestRec.Acted = Now
+        BestRec.Pending = {
+            PredY = Offset.Y, RootPos = Root.Position, At = Now, MinDist = math.huge, MinAt = Now,
+            Kind = DoCatch and "catch" or Height, Dipped = BestDipped, FullDip = BestFullDip,
+            StraightY = BestStraightY, PredT = BestTRaw, PredDist = BestDist,
+            Right = Right, PredLat = Offset:Dot(Right),
+        }
+        if DoCatch then
+            if CONFIG.Debug then
+                print(string.format(
+                    "[autodive] catch | T=%.2f lead=%.2f dist=%.1f offsetY=%.1f speed=%.0f",
+                    BestT, Lead, BestDist, Offset.Y, BestSpeed
+                ))
+            end
+            Launch("catch")
+        else
+            if CONFIG.Debug then
+                print(string.format(
+                    "[autodive] dive %s %s | T=%.2f lead=%.2f speed=%.0f dist=%.1f offsetY=%.1f straightY=%.1f dip=%s lateral=%.1f turn=%.2f accelY=%.1f decel=%.0f bounce=%s ping=%.0fms",
+                    Height, tostring(Side), BestT, Lead, BestSpeed, BestDist, Offset.Y, BestStraightY,
+                    tostring(BestDipped), Offset:Dot(Right), BestOmega, BestAccel, BestDecel, tostring(BestBounced), PingMs
+                ))
+            end
+            Launch("dive", Height, Side)
+        end
+    end
+
+    table.insert(Conns, RunService.Heartbeat:Connect(Tick))
+    table.insert(Conns, UserInputService.WindowFocused:Connect(function()
+        WindowFocused = true
+    end))
+    table.insert(Conns, UserInputService.WindowFocusReleased:Connect(function()
+        WindowFocused = false
+        ReleaseAll()
+    end))
+
+    function Self:SetEnabled(State)
+        self.Enabled = State and true or false
+        if not self.Enabled then
+            ReleaseAll()
+        end
+    end
+
+    function Self:Set(Key, Value)
+        if Settings[Key] == nil then return end
+        local Num = tonumber(Value)
+        if Num and Num == Num and math.abs(Num) < math.huge then
+            Settings[Key] = Num
+        end
+    end
+
+    function Self:Destroy()
+        Alive = false
+        self.Enabled = false
+        for _, Conn in ipairs(Conns) do
+            pcall(function() Conn:Disconnect() end)
+        end
+        table.clear(Conns)
+        ReleaseAll()
+    end
+
+    env._AUTODIVE_CLEANUP = function()
+        Self:Destroy()
+    end
+
+    return Self
+end
+
 local bigfoot = CreateHitboxExtender(2.1)
+local autodive = CreateAutoDive()
 
 physics:Section("ball", "Left", "general")
 
@@ -1103,6 +1807,28 @@ ui.slider({
     Decimals=2,
     Callback=function(val)
         bigfoot:SetSize(val)
+    end
+})
+
+ui.toggle({
+    Title="autodive",
+    Flag="autodive",
+    Default=false,
+    Callback=function(enabled)
+        autodive:SetEnabled(enabled)
+    end
+})
+
+ui.slider({
+    Title="min shot speed",
+    Flag="autodive-minspeed",
+    Symbol=" studs/s",
+    Default=35,
+    Min=5,
+    Max=200,
+    Decimals=0,
+    Callback=function(val)
+        autodive:Set("MinSpeed", val)
     end
 })
 
@@ -1474,6 +2200,9 @@ local function CreateKeybindsList()
         if ui.Flags["bigfoot"] then
             local reach = ui.Flags["bigfoot-reach"] or 2.1
             table.insert(entries, string.format("bigfoot [%.1f]", reach))
+        end
+        if ui.Flags["autodive"] then
+            table.insert(entries, "autodive [on]")
         end
         if ui.Flags["velocity-enabled"] then
             local vel = tonumber(ui.Flags["velocity"]) or 0
