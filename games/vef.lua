@@ -40,6 +40,92 @@ local function chase()
 
     local Connections = {}
     local Tool = false
+    local LastToucher = {}
+    local HookedBalls = {}
+    local PathConnections = {}
+    local HookedPath = nil
+
+    local TOUCH_KEYS = {"LastTouch", "LastTouched", "LastHit", "Owner", "Holder"}
+
+    local function GetPlayerFromPart(Part)
+        if not Part then return nil end
+        local Model = Part:FindFirstAncestorOfClass("Model")
+        if not Model then return nil end
+        return Players:GetPlayerFromCharacter(Model)
+    end
+
+    local function HookBall(Ball)
+        if not Ball:IsA("BasePart") or HookedBalls[Ball] then return end
+        HookedBalls[Ball] = Ball.Touched:Connect(function(OtherPart)
+            local Toucher = GetPlayerFromPart(OtherPart)
+            if Toucher then
+                LastToucher[Ball] = Toucher
+            end
+        end)
+    end
+
+    local function UnhookBall(Ball)
+        if HookedBalls[Ball] then
+            HookedBalls[Ball]:Disconnect()
+            HookedBalls[Ball] = nil
+        end
+        LastToucher[Ball] = nil
+    end
+
+    local function SetupPath(Path)
+        if HookedPath == Path then return end
+
+        for _, Connection in PathConnections do
+            Connection:Disconnect()
+        end
+        table.clear(PathConnections)
+
+        for Ball in pairs(HookedBalls) do
+            UnhookBall(Ball)
+        end
+
+        HookedPath = Path
+        if not Path then return end
+
+        for _, Child in Path:GetChildren() do
+            HookBall(Child)
+        end
+
+        table.insert(PathConnections, Path.ChildAdded:Connect(HookBall))
+        table.insert(PathConnections, Path.ChildRemoved:Connect(UnhookBall))
+    end
+
+    local function ResolveLastToucher(Ball)
+        local Toucher = LastToucher[Ball]
+        if Toucher and Toucher.Parent == Players then
+            return Toucher
+        end
+
+        for _, Key in ipairs(TOUCH_KEYS) do
+            local Attr = Ball:GetAttribute(Key)
+            if typeof(Attr) == "string" and Attr ~= "" then
+                local Found = Players:FindFirstChild(Attr)
+                if Found then return Found end
+            end
+
+            local Obj = Ball:FindFirstChild(Key)
+            if Obj then
+                if Obj:IsA("ObjectValue") and Obj.Value then
+                    if Obj.Value:IsA("Player") then
+                        return Obj.Value
+                    elseif Obj.Value:IsA("Model") then
+                        local Found = Players:GetPlayerFromCharacter(Obj.Value)
+                        if Found then return Found end
+                    end
+                elseif Obj:IsA("StringValue") and Obj.Value ~= "" then
+                    local Found = Players:FindFirstChild(Obj.Value)
+                    if Found then return Found end
+                end
+            end
+        end
+
+        return nil
+    end
 
     local function CheckTools()
         Tool = false
@@ -94,6 +180,7 @@ local function chase()
     end)
 
     HandleCharacter()
+    SetupPath(getgenv().PATH)
 
     RunService.RenderStepped:Connect(function()
         if not ui.Flags["ball-chase"] then
@@ -110,6 +197,7 @@ local function chase()
         end
 
         if not Path then return end
+        SetupPath(Path)
 
         local NearestBall = nil
         local SmallestMagnitude = math.huge
@@ -125,22 +213,33 @@ local function chase()
         end
 
         if not NearestBall then return end
-
-        if SmallestMagnitude > getgenv().MAX_DISTANCE then return end
-        if Humanoid.MoveDirection.Magnitude > 0 then return end
-        if SmallestMagnitude < getgenv().MIN_DISTANCE then return end
         if getgenv().OWNERCHECK and isnetworkowner(NearestBall) then return end
-        if getgenv().AIRCHECK and NearestBall.Position.Y > Head.Position.Y then return end
+
+        local TargetPlayer = ResolveLastToucher(NearestBall)
+        if not TargetPlayer or TargetPlayer == LocalPlayer then return end
+
+        local TargetCharacter = TargetPlayer.Character
+        if not TargetCharacter then return end
+
+        local TargetHumanoid = TargetCharacter:FindFirstChildOfClass("Humanoid")
+        local TargetRoot = TargetCharacter:FindFirstChild("HumanoidRootPart")
+        if not TargetHumanoid or TargetHumanoid.Health <= 0 or not TargetRoot then return end
+
+        local TargetDistance = (TargetRoot.Position - HumanoidRootPart.Position).Magnitude
+        if TargetDistance > getgenv().MAX_DISTANCE then return end
+        if Humanoid.MoveDirection.Magnitude > 0 then return end
+        if TargetDistance < getgenv().MIN_DISTANCE then return end
+        if getgenv().AIRCHECK and TargetRoot.Position.Y > Head.Position.Y then return end
 
         if getgenv().PREDICTION then
             Humanoid:Move(
-                NearestBall.Position + NearestBall.AssemblyLinearVelocity
+                TargetRoot.Position + TargetRoot.AssemblyLinearVelocity
                     - HumanoidRootPart.Position,
                 false
             )
         else
             Humanoid:Move(
-                NearestBall.Position - HumanoidRootPart.Position,
+                TargetRoot.Position - HumanoidRootPart.Position,
                 false
             )
         end
