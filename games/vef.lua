@@ -1002,6 +1002,54 @@ local function CreateHitboxExtender(initialSize)
 		end
 	end))
 
+	local saveModule = nil
+	local saveModuleTried = -10
+	local saveLastCatch = 0
+
+	local function getToolManagment()
+		if saveModule then return saveModule end
+		local now = os.clock()
+		if now - saveModuleTried < 1 then return nil end
+		saveModuleTried = now
+		local backpack = Player:FindFirstChild("Backpack")
+		local mod = backpack and backpack:FindFirstChild("ToolManagment")
+		if mod and mod:IsA("ModuleScript") then
+			local ok, result = pcall(require, mod)
+			if ok and type(result) == "table" then saveModule = result end
+		end
+		return saveModule
+	end
+
+	local function trySaveCatch(ball, size)
+		if not ball or ball.Name ~= "VEF" then return end
+		local char = Player.Character
+		local tool = char and char:FindFirstChild("Save")
+		if not tool or not tool:IsA("Tool") then return end
+		local tm = getToolManagment()
+		if not tm then return end
+		local okCatching, catching = pcall(tm.GetCatching)
+		if not okCatching or not catching then return end
+		local okHold, holding = pcall(tm.HoldingBallStatus, tm)
+		if not okHold or holding then return end
+		local okBall, held = pcall(tm.GetGoalkeeperBall, tm)
+		if not okBall or held then return end
+		local now = os.clock()
+		if now - saveLastCatch < 0.3 then return end
+		local best = math.huge
+		for _, armName in ipairs({"Right Arm", "Left Arm"}) do
+			local arm = char:FindFirstChild(armName)
+			if arm then
+				local d = (arm.Position - ball.Position).Magnitude
+				if d < best then best = d end
+			end
+		end
+		if best > size then return end
+		saveLastCatch = now
+		pcall(function()
+			tm:atac(ball, tm.CatchType, nil, false)
+		end)
+	end
+
 	local reachLastBall = nil
 	local reachLastScan = 0
 	safeConn(RunService.Heartbeat:Connect(function()
@@ -1034,6 +1082,8 @@ local function CreateHitboxExtender(initialSize)
 		elseif not reachPart.CanTouch then
 			reachPart.CanTouch = true
 		end
+
+		trySaveCatch(ball, size)
 
 		local char = Player.Character
 		local hrp = char and char:FindFirstChild("HumanoidRootPart")
