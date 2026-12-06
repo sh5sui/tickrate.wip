@@ -54,6 +54,9 @@ local function chase()
     local ChangedAutoRotate = false
     local SavedAutoRotate = true
     local CurrentMoveDir = Vector3.zero
+    local CurrentGuardAxis = nil
+    local PrevTargetVel = Vector3.zero
+    local TargetAccel = Vector3.zero
     local LastTargetPlayer = nil
     local ReactionUntil = 0
     local NoiseSeed = math.random() * 100
@@ -88,6 +91,9 @@ local function chase()
         RestoreAutoRotate()
         WasChasing = false
         CurrentMoveDir = Vector3.zero
+        CurrentGuardAxis = nil
+        PrevTargetVel = Vector3.zero
+        TargetAccel = Vector3.zero
         LastTargetPlayer = nil
     end
 
@@ -463,38 +469,86 @@ local function chase()
             return
         end
 
-        -- Lock AutoRotate off while jockeying so backing up (S-holding) never spins the character 180 deg
-        if not ChangedAutoRotate then
-            SavedAutoRotate = Humanoid.AutoRotate
-            ChangedAutoRotate = true
-        end
-        Humanoid.AutoRotate = false
+        local IsShiftLocked = (UserInputService.MouseBehavior == Enum.MouseBehavior.LockCenter)
 
-        -- Smoothly face toward the player (yaw only, capped turn rate for legit look)
         local RawToTarget = Vector3.new(
             TargetRoot.Position.X - HumanoidRootPart.Position.X,
             0,
             TargetRoot.Position.Z - HumanoidRootPart.Position.Z
         )
-        if RawToTarget.Magnitude > 0.05 then
-            local FaceDir = RawToTarget.Unit
-            local CurrentLook = Vector3.new(HumanoidRootPart.CFrame.LookVector.X, 0, HumanoidRootPart.CFrame.LookVector.Z)
-            if CurrentLook.Magnitude > 0.001 then
-                CurrentLook = CurrentLook.Unit
-                local FaceRate = 12 - (6 * Humanize) -- smooth yaw tracking without snapping
-                local FaceAlpha = 1 - math.exp(-dt * FaceRate)
-                local SmoothedLook = CurrentLook:Lerp(FaceDir, FaceAlpha)
-                if SmoothedLook.Magnitude > 0.001 then
-                    SmoothedLook = SmoothedLook.Unit
-                    HumanoidRootPart.CFrame = CFrame.lookAt(
-                        HumanoidRootPart.Position,
-                        HumanoidRootPart.Position + SmoothedLook
-                    )
+
+        if IsShiftLocked then
+            -- Inside shiftlock: let user move camera freely and do not override character facing
+            RestoreAutoRotate()
+        else
+            -- Outside shiftlock: lock AutoRotate off while jockeying and smoothly face character + camera toward target
+            if not ChangedAutoRotate then
+                SavedAutoRotate = Humanoid.AutoRotate
+                ChangedAutoRotate = true
+            end
+            Humanoid.AutoRotate = false
+
+            if RawToTarget.Magnitude > 0.05 then
+                local FaceDir = RawToTarget.Unit
+                local CurrentLook = Vector3.new(HumanoidRootPart.CFrame.LookVector.X, 0, HumanoidRootPart.CFrame.LookVector.Z)
+                if CurrentLook.Magnitude > 0.001 then
+                    CurrentLook = CurrentLook.Unit
+                    local FaceRate = 12 - (6 * Humanize)
+                    local FaceAlpha = 1 - math.exp(-dt * FaceRate)
+                    local SmoothedLook = CurrentLook:Lerp(FaceDir, FaceAlpha)
+                    if SmoothedLook.Magnitude > 0.001 then
+                        SmoothedLook = SmoothedLook.Unit
+                        HumanoidRootPart.CFrame = CFrame.lookAt(
+                            HumanoidRootPart.Position,
+                            HumanoidRootPart.Position + SmoothedLook
+                        )
+                    end
+                end
+            end
+
+            local Cam = workspace.CurrentCamera
+            if Cam and not UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2) then
+                local CamPos = Cam.CFrame.Position
+                local FocusPos = Cam.Focus.Position
+                local CamDist = (CamPos - FocusPos).Magnitude
+                if CamDist > 0.5 and CamDist < 60 then
+                    local ToTargetCam = Vector3.new(TargetRoot.Position.X - FocusPos.X, 0, TargetRoot.Position.Z - FocusPos.Z)
+                    if ToTargetCam.Magnitude > 0.5 then
+                        local DesiredYawDir = ToTargetCam.Unit
+                        local CurrentCamLook = Cam.CFrame.LookVector
+                        local CurrentFlatLook = Vector3.new(CurrentCamLook.X, 0, CurrentCamLook.Z)
+                        if CurrentFlatLook.Magnitude > 0.001 then
+                            CurrentFlatLook = CurrentFlatLook.Unit
+                            local CamRate = 9 - (4.5 * Humanize)
+                            local CamAlpha = 1 - math.exp(-dt * CamRate)
+                            local BlendedFlat = CurrentFlatLook:Lerp(DesiredYawDir, CamAlpha)
+                            if BlendedFlat.Magnitude > 0.001 then
+                                BlendedFlat = BlendedFlat.Unit
+                                local Pitch = math.asin(math.clamp(CurrentCamLook.Y, -0.95, 0.95))
+                                local CosP = math.cos(Pitch)
+                                local NewLook = Vector3.new(
+                                    BlendedFlat.X * CosP,
+                                    math.sin(Pitch),
+                                    BlendedFlat.Z * CosP
+                                ).Unit
+                                Cam.CFrame = CFrame.lookAt(FocusPos - NewLook * CamDist, FocusPos)
+                            end
+                        end
+                    end
                 end
             end
         end
 
         local TargetVelFlat = Vector3.new(TargetRoot.AssemblyLinearVelocity.X, 0, TargetRoot.AssemblyLinearVelocity.Z)
+        if dt > 0.0001 then
+            local InstAccel = (TargetVelFlat - PrevTargetVel) / dt
+            if InstAccel.Magnitude > 120 then
+                InstAccel = InstAccel.Unit * 120
+            end
+            TargetAccel = TargetAccel:Lerp(InstAccel, 1 - math.exp(-dt * 8))
+        end
+        PrevTargetVel = TargetVelFlat
+
         local PredEnabled = ui.Flags["autoguard-prediction"]
         if PredEnabled == nil then
             PredEnabled = getgenv().PREDICTION
@@ -504,39 +558,66 @@ local function chase()
             PredMode = "off"
         end
 
-        -- Ball-race intercept check: if we're closer or likely to reach the ball before the target, run at the ball
+        -- Iterative ball-race intercept solver (accounts for ball drag + both players' closing speeds)
         local InterceptingBall = false
         local DesiredDir = Vector3.zero
 
         if PredMode == "intercept" and BestBall and BestBall.Parent then
             local BallVelFlat = Vector3.new(BestBall.AssemblyLinearVelocity.X, 0, BestBall.AssemblyLinearVelocity.Z)
-            local PredBallPos = BestBall.Position + BallVelFlat * 0.25
             local FlatBallNow = Vector3.new(BestBall.Position.X, HumanoidRootPart.Position.Y, BestBall.Position.Z)
-            local FlatPredBall = Vector3.new(PredBallPos.X, HumanoidRootPart.Position.Y, PredBallPos.Z)
+            local TargetBallNow = Vector3.new(BestBall.Position.X, TargetRoot.Position.Y, BestBall.Position.Z)
 
             local RawMyDist = (FlatBallNow - HumanoidRootPart.Position).Magnitude
-            local RawTargetDist = (Vector3.new(BestBall.Position.X, TargetRoot.Position.Y, BestBall.Position.Z) - TargetRoot.Position).Magnitude
+            local RawTargetDist = (TargetBallNow - TargetRoot.Position).Magnitude
 
-            local MyDistPred = (FlatPredBall - HumanoidRootPart.Position).Magnitude
-            local TargetDistPred = (Vector3.new(PredBallPos.X, TargetRoot.Position.Y, PredBallPos.Z) - TargetRoot.Position).Magnitude
+            -- Only consider intercepting when the ball is genuinely loose (not glued at the attacker's feet)
+            local BallIsLoose = (RawTargetDist > 4.5) or (BallVelFlat.Magnitude > 8)
+            if BallIsLoose then
+                local MySpeed = math.max(Humanoid.WalkSpeed, 16)
+                local TargetSpeed = math.max(TargetHumanoid.WalkSpeed, 16)
+                local MyVelFlat = Vector3.new(HumanoidRootPart.AssemblyLinearVelocity.X, 0, HumanoidRootPart.AssemblyLinearVelocity.Z)
+                local DragK = (BestBall.Position.Y > HumanoidRootPart.Position.Y + 1.5) and 0.35 or 1.35
 
-            local MySpeed = math.max(Humanoid.WalkSpeed, 16)
-            local TargetSpeed = math.max(TargetHumanoid.WalkSpeed, 16)
+                local BestInterceptPos = nil
+                local BestT = math.huge
+                for Step = 1, 10 do
+                    local T = Step * 0.08
+                    local DragFactor = (1 - math.exp(-DragK * T)) / DragK
+                    local SampleBall = BestBall.Position + BallVelFlat * DragFactor
+                    local FlatSample = Vector3.new(SampleBall.X, HumanoidRootPart.Position.Y, SampleBall.Z)
+                    local TargetSample = Vector3.new(SampleBall.X, TargetRoot.Position.Y, SampleBall.Z)
 
-            local MyToBallDir = MyDistPred > 0.01 and (FlatPredBall - HumanoidRootPart.Position).Unit or Vector3.zero
-            local TargetToBallDir = TargetDistPred > 0.01 and (Vector3.new(PredBallPos.X, TargetRoot.Position.Y, PredBallPos.Z) - TargetRoot.Position).Unit or Vector3.zero
+                    local MyDistT = (FlatSample - HumanoidRootPart.Position).Magnitude
+                    local TargetDistT = (TargetSample - TargetRoot.Position).Magnitude
 
-            local MyVelFlat = Vector3.new(HumanoidRootPart.AssemblyLinearVelocity.X, 0, HumanoidRootPart.AssemblyLinearVelocity.Z)
-            local MyClosing = math.max(0, MyVelFlat:Dot(MyToBallDir))
-            local TargetClosing = math.max(0, TargetVelFlat:Dot(TargetToBallDir))
+                    local MyDirT = MyDistT > 0.01 and (FlatSample - HumanoidRootPart.Position).Unit or Vector3.zero
+                    local TargetDirT = TargetDistT > 0.01 and (TargetSample - TargetRoot.Position).Unit or Vector3.zero
 
-            local MyTime = MyDistPred / math.max(MySpeed + MyClosing * 0.25, 1)
-            local TargetTime = TargetDistPred / math.max(TargetSpeed + TargetClosing * 0.25, 1)
+                    local MyEffSpeed = math.max(MySpeed + math.max(0, MyVelFlat:Dot(MyDirT)) * 0.2, 1)
+                    local TargetEffSpeed = math.max(TargetSpeed + math.max(0, TargetVelFlat:Dot(TargetDirT)) * 0.2, 1)
 
-            if (RawMyDist < RawTargetDist - 0.5) or (MyTime < TargetTime - 0.04) then
-                InterceptingBall = true
-                if MyDistPred > 0.5 then
-                    DesiredDir = MyToBallDir
+                    local MyTimeT = MyDistT / MyEffSpeed
+                    local TargetTimeT = TargetDistT / TargetEffSpeed
+
+                    if MyTimeT <= T + 0.05 and MyTimeT < TargetTimeT * 0.85 and MyTimeT < TargetTimeT - 0.12 then
+                        BestInterceptPos = FlatSample
+                        BestT = MyTimeT
+                        break
+                    end
+                end
+
+                if BestInterceptPos and BestT < math.huge then
+                    local ToIntercept = BestInterceptPos - HumanoidRootPart.Position
+                    if ToIntercept.Magnitude > 0.5 then
+                        InterceptingBall = true
+                        DesiredDir = ToIntercept.Unit
+                    end
+                elseif RawMyDist < RawTargetDist - 1.5 and RawMyDist < 12 then
+                    local ToBall = FlatBallNow - HumanoidRootPart.Position
+                    if ToBall.Magnitude > 0.5 then
+                        InterceptingBall = true
+                        DesiredDir = ToBall.Unit
+                    end
                 end
             end
         end
@@ -544,50 +625,54 @@ local function chase()
         if not InterceptingBall then
             local TargetPos = TargetRoot.Position
             if PredMode ~= "off" then
-                local LeadTime = math.clamp(TargetDistance / math.max(Humanoid.WalkSpeed, 16), 0.06, 0.22)
+                local LeadTime = math.clamp(TargetDistance / math.max(Humanoid.WalkSpeed, 16), 0.08, 0.34)
                 if Humanize > 0 then
-                    LeadTime *= (1 + math.noise(Now * 1.1, NoiseSeed) * 0.15 * Humanize)
+                    LeadTime *= (1 + math.noise(Now * 1.1, NoiseSeed) * 0.12 * Humanize)
                 end
-                TargetPos = TargetPos + TargetVelFlat * LeadTime
+                TargetPos = TargetPos + TargetVelFlat * LeadTime + 0.5 * TargetAccel * (LeadTime * LeadTime)
             end
 
             local PlayerFlat = Vector3.new(TargetPos.X, HumanoidRootPart.Position.Y, TargetPos.Z)
             local OwnFlat = HumanoidRootPart.Position
             local BallFlat = Vector3.new(BestBall.Position.X, OwnFlat.Y, BestBall.Position.Z)
 
-            -- Determine the attacker's forward axis so we always stay ahead of them (even if they step behind the ball)
+            -- Anchor GuardAxis to the front/defensive side so backing behind the ball never flips us behind them
+            local OwnSideAxis = RawToTarget.Magnitude > 0.05 and -RawToTarget.Unit or HumanoidRootPart.CFrame.LookVector
+            if not CurrentGuardAxis or CurrentGuardAxis.Magnitude < 0.001 then
+                CurrentGuardAxis = OwnSideAxis
+            end
+
+            local CandidateAxis = nil
             local PlayerToBall = BallFlat - PlayerFlat
-            local ForwardAxis = nil
-            if TargetVelFlat.Magnitude > 1.5 and PlayerToBall.Magnitude > 0.5 and PlayerToBall.Magnitude < 14 then
-                local Blended = TargetVelFlat.Unit * 0.65 + PlayerToBall.Unit * 0.35
-                if Blended.Magnitude > 0.001 then
-                    ForwardAxis = Blended.Unit
+            if TargetVelFlat.Magnitude > 2.0 and TargetVelFlat.Unit:Dot(CurrentGuardAxis) > -0.2 then
+                CandidateAxis = TargetVelFlat.Unit
+            elseif PlayerToBall.Magnitude > 0.5 and PlayerToBall.Unit:Dot(CurrentGuardAxis) > -0.2 then
+                CandidateAxis = PlayerToBall.Unit
+            end
+
+            if CandidateAxis then
+                local AxisRate = 6 - (2.5 * Humanize)
+                local BlendedAxis = CurrentGuardAxis:Lerp(CandidateAxis, 1 - math.exp(-dt * AxisRate))
+                if BlendedAxis.Magnitude > 0.001 then
+                    CurrentGuardAxis = BlendedAxis.Unit
                 end
-            elseif TargetVelFlat.Magnitude > 1.5 then
-                ForwardAxis = TargetVelFlat.Unit
-            elseif PlayerToBall.Magnitude > 0.5 then
-                ForwardAxis = PlayerToBall.Unit
             end
 
-            if not ForwardAxis or ForwardAxis.Magnitude < 0.001 then
-                local LookFlat = Vector3.new(TargetRoot.CFrame.LookVector.X, 0, TargetRoot.CFrame.LookVector.Z)
-                ForwardAxis = LookFlat.Magnitude > 0.001 and LookFlat.Unit or (RawToTarget.Magnitude > 0.001 and -RawToTarget.Unit or HumanoidRootPart.CFrame.LookVector)
-            end
-
+            local ForwardAxis = CurrentGuardAxis
             local BreathingOffset = Humanize > 0 and (math.noise(Now * 0.7, NoiseSeed + 17) * 0.35 * Humanize) or 0
             local ClosingSpeed = math.max(0, TargetVelFlat:Dot(ForwardAxis))
-            local RushBuffer = math.clamp(ClosingSpeed * 0.12, 0, 3.0)
+            local RushBuffer = math.clamp(ClosingSpeed * 0.14, 0, 3.5)
             local DesiredDist = math.max(0, KeepDist + RushBuffer + BreathingOffset)
             local Deadband = 0.35 + (0.4 * Humanize)
 
             local RelPos = OwnFlat - PlayerFlat
             local ForwardProgress = RelPos:Dot(ForwardAxis)
 
-            if ForwardProgress < 0 then
-                -- Currently behind the player: swing laterally around them to get back ahead of their ForwardAxis
+            if ForwardProgress < 0.5 then
+                -- Behind or level with the player: circle around the open side to get back ahead
                 local RightAxis = Vector3.new(-ForwardAxis.Z, 0, ForwardAxis.X)
                 local SideSign = RelPos:Dot(RightAxis) >= 0 and 1 or -1
-                local RecoveryPoint = PlayerFlat + ForwardAxis * math.max(DesiredDist, 2.5) + RightAxis * (SideSign * 3.0)
+                local RecoveryPoint = PlayerFlat + ForwardAxis * math.max(DesiredDist, 3.5) + RightAxis * (SideSign * 3.5)
                 local ToRecovery = RecoveryPoint - OwnFlat
                 if ToRecovery.Magnitude > 0.1 then
                     DesiredDir = ToRecovery.Unit
@@ -609,8 +694,8 @@ local function chase()
 
                 local LateralOffset = ToGuard - ForwardAxis * ToGuard:Dot(ForwardAxis)
                 local LateralMove = Vector3.zero
-                if LateralOffset.Magnitude > 0.45 then
-                    LateralMove = LateralOffset.Unit * math.clamp(LateralOffset.Magnitude / 2.5, 0.25, 0.85)
+                if LateralOffset.Magnitude > 0.4 then
+                    LateralMove = LateralOffset.Unit * math.clamp(LateralOffset.Magnitude / 2.2, 0.3, 0.9)
                 end
 
                 DesiredDir = RadialMove + LateralMove
@@ -947,6 +1032,11 @@ ui.toggle({
     Callback=function(v)
         if v then
             chase()
+        else
+            local env = (getgenv and getgenv()) or shared
+            if type(env._CHASE_CLEANUP) == "function" then
+                pcall(env._CHASE_CLEANUP)
+            end
         end
     end
 })
@@ -1106,6 +1196,209 @@ ui.toggle({
         else
             ui.watermark(false)
         end
+    end
+})
+
+local function CreateKeybindsList()
+    local env = (getgenv and getgenv()) or shared
+    if env._KEYBINDS_CLEANUP and type(env._KEYBINDS_CLEANUP) == "function" then
+        pcall(env._KEYBINDS_CLEANUP)
+    end
+
+    local UserInputService = game:GetService("UserInputService")
+    local TweenService = game:GetService("TweenService")
+    local CoreGui = game:GetService("CoreGui")
+
+    local ParentGui = (gethui and gethui()) or CoreGui
+    local ScreenGui = Instance.new("ScreenGui")
+    ScreenGui.Name = "TickrateKeybinds"
+    ScreenGui.ResetOnSpawn = false
+    ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    local okParent = pcall(function() ScreenGui.Parent = ParentGui end)
+    if not okParent then
+        ScreenGui.Parent = players.LocalPlayer:WaitForChild("PlayerGui")
+    end
+
+    local AccentColor = (ui.Theme and ui.Theme.Accent and ui.Theme.Accent[1]) or Color3.fromRGB(130, 110, 255)
+
+    local Container = Instance.new("Frame")
+    Container.Name = "KeybindsContainer"
+    Container.Position = UDim2.new(0, 18, 0, 56)
+    Container.Size = UDim2.new(0, 160, 0, 26)
+    Container.BackgroundColor3 = Color3.fromRGB(16, 16, 20)
+    Container.BorderSizePixel = 0
+    Container.ClipsDescendants = true
+    Container.Parent = ScreenGui
+
+    local Stroke = Instance.new("UIStroke")
+    Stroke.Color = Color3.fromRGB(40, 40, 48)
+    Stroke.Thickness = 1
+    Stroke.Parent = Container
+
+    local TopAccent = Instance.new("Frame")
+    TopAccent.Size = UDim2.new(1, 0, 0, 2)
+    TopAccent.BackgroundColor3 = AccentColor
+    TopAccent.BorderSizePixel = 0
+    TopAccent.Parent = Container
+
+    local Header = Instance.new("TextLabel")
+    Header.Size = UDim2.new(1, -12, 0, 22)
+    Header.Position = UDim2.new(0, 6, 0, 2)
+    Header.BackgroundTransparency = 1
+    Header.Font = Enum.Font.Code
+    Header.TextSize = 13
+    Header.TextColor3 = Color3.fromRGB(235, 235, 240)
+    Header.TextXAlignment = Enum.TextXAlignment.Left
+    Header.Text = "keybinds"
+    Header.Parent = Container
+
+    local ListHolder = Instance.new("Frame")
+    ListHolder.Position = UDim2.new(0, 0, 0, 24)
+    ListHolder.Size = UDim2.new(1, 0, 1, -24)
+    ListHolder.BackgroundTransparency = 1
+    ListHolder.Parent = Container
+
+    local Layout = Instance.new("UIListLayout")
+    Layout.SortOrder = Enum.SortOrder.LayoutOrder
+    Layout.Padding = UDim.new(0, 2)
+    Layout.Parent = ListHolder
+
+    local Padding = Instance.new("UIPadding")
+    Padding.PaddingLeft = UDim.new(0, 8)
+    Padding.PaddingRight = UDim.new(0, 8)
+    Padding.PaddingBottom = UDim.new(0, 6)
+    Padding.Parent = ListHolder
+
+    -- Smooth drag support
+    local Dragging = false
+    local DragStart, StartPos
+    local Conns = {}
+
+    table.insert(Conns, Container.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then
+            Dragging = true
+            DragStart = input.Position
+            StartPos = Container.Position
+        end
+    end))
+
+    table.insert(Conns, UserInputService.InputChanged:Connect(function(input)
+        if Dragging and input.UserInputType == Enum.UserInputType.MouseMovement then
+            local Delta = input.Position - DragStart
+            Container.Position = UDim2.new(
+                StartPos.X.Scale,
+                StartPos.X.Offset + Delta.X,
+                StartPos.Y.Scale,
+                StartPos.Y.Offset + Delta.Y
+            )
+        end
+    end))
+
+    table.insert(Conns, UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 then
+            Dragging = false
+        end
+    end))
+
+    local RowPool = {}
+    local LastSignature = ""
+    local LastTargetW, LastTargetH = 160, 26
+
+    local function GetActiveEntries()
+        local entries = {}
+        table.insert(entries, "menu [" .. (ui.ToggleKey and ui.ToggleKey.Name or "Insert") .. "]")
+        if ui.Flags["autoguard"] then
+            local mode = ui.Flags["autoguard-prediction"] and (ui.Flags["autoguard-prediction-mode"] or "intercept") or "off"
+            table.insert(entries, "autoguard [" .. mode .. "]")
+        end
+        if ui.Flags["bigfoot"] then
+            local reach = ui.Flags["bigfoot-reach"] or 2.1
+            table.insert(entries, string.format("bigfoot [%.1f]", reach))
+        end
+        if ui.Flags["velocity-enabled"] then
+            local vel = tonumber(ui.Flags["velocity"]) or 0
+            if vel > 0 then
+                table.insert(entries, "velocity [+" .. tostring(vel) .. "]")
+            else
+                table.insert(entries, "velocity [on]")
+            end
+        end
+        if ui.Flags["ambient"] then
+            table.insert(entries, "ambient [on]")
+        end
+        return entries
+    end
+
+    local SizeTween = nil
+    local function UpdateList()
+        local enabled = ui.Flags["keybinds-list"]
+        if enabled == nil then enabled = true end
+        Container.Visible = enabled
+        if not enabled then return end
+
+        local entries = GetActiveEntries()
+        local sig = table.concat(entries, "|")
+        if sig == LastSignature then return end
+        LastSignature = sig
+
+        local maxWidth = 140
+        for i, text in ipairs(entries) do
+            local label = RowPool[i]
+            if not label then
+                label = Instance.new("TextLabel")
+                label.Size = UDim2.new(1, 0, 0, 16)
+                label.BackgroundTransparency = 1
+                label.Font = Enum.Font.Code
+                label.TextSize = 12
+                label.TextColor3 = Color3.fromRGB(190, 190, 200)
+                label.TextXAlignment = Enum.TextXAlignment.Left
+                label.Parent = ListHolder
+                RowPool[i] = label
+            end
+            label.Visible = true
+            label.LayoutOrder = i
+            label.Text = text
+            local w = label.TextBounds.X + 20
+            if w > maxWidth then maxWidth = w end
+        end
+
+        for i = #entries + 1, #RowPool do
+            RowPool[i].Visible = false
+        end
+
+        local targetH = 28 + (#entries * 18)
+        local targetW = math.max(150, maxWidth)
+        if targetW ~= LastTargetW or targetH ~= LastTargetH then
+            LastTargetW, LastTargetH = targetW, targetH
+            if SizeTween then SizeTween:Cancel() end
+            SizeTween = TweenService:Create(
+                Container,
+                TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+                { Size = UDim2.new(0, targetW, 0, targetH) }
+            )
+            SizeTween:Play()
+        end
+    end
+
+    table.insert(Conns, RunService.RenderStepped:Connect(UpdateList))
+
+    env._KEYBINDS_CLEANUP = function()
+        for _, c in ipairs(Conns) do
+            pcall(function() c:Disconnect() end)
+        end
+        table.clear(Conns)
+        pcall(function() ScreenGui:Destroy() end)
+    end
+end
+
+CreateKeybindsList()
+
+ui.toggle({
+    Title="keybinds list",
+    Flag="keybinds-list",
+    Default=true,
+    Callback=function(enabled)
+        ui.Flags["keybinds-list"] = enabled
     end
 })
 
