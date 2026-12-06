@@ -97,6 +97,53 @@ local function chase()
         LastTargetPlayer = nil
     end
 
+    local CachedGoals = {}
+    local LastGoalScan = 0
+
+    local function FindDefendGoal(PlayerFlat, OwnFlat)
+        local Now = os.clock()
+        if Now - LastGoalScan > 5 or #CachedGoals == 0 then
+            LastGoalScan = Now
+            table.clear(CachedGoals)
+            for _, Desc in ipairs(workspace:GetDescendants()) do
+                if Desc:IsA("BasePart") then
+                    local Lower = Desc.Name:lower()
+                    if Lower == "rim" or Lower == "hoop" or Lower == "basket" or Lower == "goal" or Lower:find("rim") or Lower:find("hoop") then
+                        if Desc.Position.Y > 3 and Desc.Position.Y < 40 then
+                            table.insert(CachedGoals, Desc)
+                        end
+                    end
+                end
+            end
+        end
+
+        if #CachedGoals == 0 then
+            return nil
+        end
+
+        local ToOwn = OwnFlat - PlayerFlat
+        local ToOwnUnit = ToOwn.Magnitude > 0.1 and ToOwn.Unit or nil
+
+        local BestGoal = nil
+        local BestScore = -math.huge
+        for _, GoalPart in ipairs(CachedGoals) do
+            if not GoalPart or not GoalPart.Parent then continue end
+            local GoalFlat = Vector3.new(GoalPart.Position.X, OwnFlat.Y, GoalPart.Position.Z)
+            local ToGoal = GoalFlat - PlayerFlat
+            local Dist = ToGoal.Magnitude
+            if Dist > 1 and Dist < 200 then
+                local AlignScore = ToOwnUnit and ToGoal.Unit:Dot(ToOwnUnit) or 0
+                local Score = AlignScore * 2.0 - (Dist * 0.01)
+                if Score > BestScore then
+                    BestScore = Score
+                    BestGoal = GoalFlat
+                end
+            end
+        end
+
+        return BestGoal
+    end
+
     local function IsTeammate(OtherPlayer)
         if not OtherPlayer or OtherPlayer == LocalPlayer then
             return true
@@ -636,40 +683,49 @@ local function chase()
             local OwnFlat = HumanoidRootPart.Position
             local BallFlat = Vector3.new(BestBall.Position.X, OwnFlat.Y, BestBall.Position.Z)
 
-            -- Anchor GuardAxis to the front/defensive side so backing behind the ball never flips us behind them
-            local OwnSideAxis = RawToTarget.Magnitude > 0.05 and -RawToTarget.Unit or HumanoidRootPart.CFrame.LookVector
-            if not CurrentGuardAxis or CurrentGuardAxis.Magnitude < 0.001 then
-                CurrentGuardAxis = OwnSideAxis
-            end
+            -- Anchor GuardAxis to the defended hoop/goal (just like basketball autoguard in the clip)
+            -- Falls back to the front/defensive side axis if no court hoop/goal is found
+            local DefendGoal = FindDefendGoal(PlayerFlat, OwnFlat)
+            if DefendGoal then
+                local ToGoal = DefendGoal - PlayerFlat
+                if ToGoal.Magnitude > 0.5 then
+                    CurrentGuardAxis = ToGoal.Unit
+                end
+            else
+                local OwnSideAxis = RawToTarget.Magnitude > 0.05 and -RawToTarget.Unit or HumanoidRootPart.CFrame.LookVector
+                if not CurrentGuardAxis or CurrentGuardAxis.Magnitude < 0.001 then
+                    CurrentGuardAxis = OwnSideAxis
+                end
 
-            local CandidateAxis = nil
-            local PlayerToBall = BallFlat - PlayerFlat
-            if TargetVelFlat.Magnitude > 2.0 and TargetVelFlat.Unit:Dot(CurrentGuardAxis) > -0.2 then
-                CandidateAxis = TargetVelFlat.Unit
-            elseif PlayerToBall.Magnitude > 0.5 and PlayerToBall.Unit:Dot(CurrentGuardAxis) > -0.2 then
-                CandidateAxis = PlayerToBall.Unit
-            end
+                local CandidateAxis = nil
+                local PlayerToBall = BallFlat - PlayerFlat
+                if TargetVelFlat.Magnitude > 2.0 and TargetVelFlat.Unit:Dot(CurrentGuardAxis) > -0.2 then
+                    CandidateAxis = TargetVelFlat.Unit
+                elseif PlayerToBall.Magnitude > 0.5 and PlayerToBall.Unit:Dot(CurrentGuardAxis) > -0.2 then
+                    CandidateAxis = PlayerToBall.Unit
+                end
 
-            if CandidateAxis then
-                local AxisRate = 6 - (2.5 * Humanize)
-                local BlendedAxis = CurrentGuardAxis:Lerp(CandidateAxis, 1 - math.exp(-dt * AxisRate))
-                if BlendedAxis.Magnitude > 0.001 then
-                    CurrentGuardAxis = BlendedAxis.Unit
+                if CandidateAxis then
+                    local AxisRate = 6 - (2.5 * Humanize)
+                    local BlendedAxis = CurrentGuardAxis:Lerp(CandidateAxis, 1 - math.exp(-dt * AxisRate))
+                    if BlendedAxis.Magnitude > 0.001 then
+                        CurrentGuardAxis = BlendedAxis.Unit
+                    end
                 end
             end
 
             local ForwardAxis = CurrentGuardAxis
-            local BreathingOffset = Humanize > 0 and (math.noise(Now * 0.7, NoiseSeed + 17) * 0.35 * Humanize) or 0
+            local BreathingOffset = Humanize > 0 and (math.noise(Now * 0.7, NoiseSeed + 17) * 0.3 * Humanize) or 0
             local ClosingSpeed = math.max(0, TargetVelFlat:Dot(ForwardAxis))
-            local RushBuffer = math.clamp(ClosingSpeed * 0.14, 0, 3.5)
+            local RushBuffer = math.clamp(ClosingSpeed * 0.14, 0, 3.2)
             local DesiredDist = math.max(0, KeepDist + RushBuffer + BreathingOffset)
-            local Deadband = 0.35 + (0.4 * Humanize)
+            local Deadband = 0.25 + (0.3 * Humanize)
 
             local RelPos = OwnFlat - PlayerFlat
             local ForwardProgress = RelPos:Dot(ForwardAxis)
 
             if ForwardProgress < 0.5 then
-                -- Behind or level with the player: circle around the open side to get back ahead
+                -- Behind or level with the player: arc around the open side to get back onto the hoop-side guard point
                 local RightAxis = Vector3.new(-ForwardAxis.Z, 0, ForwardAxis.X)
                 local SideSign = RelPos:Dot(RightAxis) >= 0 and 1 or -1
                 local RecoveryPoint = PlayerFlat + ForwardAxis * math.max(DesiredDist, 3.5) + RightAxis * (SideSign * 3.5)
@@ -678,27 +734,14 @@ local function chase()
                     DesiredDir = ToRecovery.Unit
                 end
             else
-                -- Ahead of the player: maintain DesiredDist along ForwardAxis (S-hold if closer) + lateral shadow
+                -- Tightly mirror the ball handler directly at GuardPoint (between them and the hoop)
                 local GuardPoint = PlayerFlat + ForwardAxis * DesiredDist
                 local ToGuard = GuardPoint - OwnFlat
-                local RadialError = ForwardProgress - DesiredDist
-
-                local RadialMove = Vector3.zero
-                if RadialError > Deadband then
-                    local Throttle = math.clamp(RadialError / 2.5, 0.45, 1)
-                    RadialMove = -ForwardAxis * Throttle
-                elseif DesiredDist > 0.5 and RadialError < -Deadband then
-                    -- S-hold away while staying ahead
-                    RadialMove = ForwardAxis
+                local GuardDist = ToGuard.Magnitude
+                if GuardDist > Deadband then
+                    local Throttle = math.clamp(GuardDist / 1.6, 0.35, 1)
+                    DesiredDir = ToGuard.Unit * Throttle
                 end
-
-                local LateralOffset = ToGuard - ForwardAxis * ToGuard:Dot(ForwardAxis)
-                local LateralMove = Vector3.zero
-                if LateralOffset.Magnitude > 0.4 then
-                    LateralMove = LateralOffset.Unit * math.clamp(LateralOffset.Magnitude / 2.2, 0.3, 0.9)
-                end
-
-                DesiredDir = RadialMove + LateralMove
             end
         end
         if DesiredDir.Magnitude < 0.05 then
