@@ -1068,7 +1068,8 @@ ui.slider({
 
 physics:Section("local", "Right", "general")
 
-ui.toggle({
+local autoguardToggle
+autoguardToggle = ui.toggle({
     Title="autoguard",
     Flag="autoguard",
     Default=false,
@@ -1083,6 +1084,80 @@ ui.toggle({
         end
     end
 })
+
+do
+    local env = (getgenv and getgenv()) or shared
+    if type(env._AUTOGUARD_BIND_CONN) == "RBXScriptConnection" then
+        pcall(function() env._AUTOGUARD_BIND_CONN:Disconnect() end)
+    end
+
+    local AutoguardKey = Enum.KeyCode.Q
+    ui.Flags["autoguard-bind"] = AutoguardKey
+
+    local okChain = false
+    if autoguardToggle and type(autoguardToggle.Keybind) == "function" then
+        okChain = pcall(function()
+            autoguardToggle:Keybind({
+                Title="autoguard keybind",
+                Flag="autoguard-bind",
+                Default=AutoguardKey,
+                Callback=function(newKey)
+                    if typeof(newKey) == "EnumItem" and newKey.EnumType == Enum.KeyCode then
+                        AutoguardKey = newKey
+                        ui.Flags["autoguard-bind"] = newKey
+                    end
+                end
+            })
+        end)
+    end
+
+    if not okChain then
+        local bindLabel
+        bindLabel = ui.label({
+            Title="autoguard bind: " .. AutoguardKey.Name
+        }):Keybind({
+            Title="autoguard keybind",
+            Flag="autoguard-bind",
+            Default=AutoguardKey,
+            Callback=function(newKey)
+                if typeof(newKey) == "EnumItem" and newKey.EnumType == Enum.KeyCode then
+                    AutoguardKey = newKey
+                    ui.Flags["autoguard-bind"] = newKey
+                    task.defer(function()
+                        bindLabel:Set("autoguard bind: " .. AutoguardKey.Name)
+                    end)
+                end
+            end
+        })
+    end
+
+    local UIS = game:GetService("UserInputService")
+    env._AUTOGUARD_BIND_CONN = UIS.InputBegan:Connect(function(input, gameProcessed)
+        if gameProcessed or UIS:GetFocusedTextBox() then return end
+        local bound = ui.Flags["autoguard-bind"]
+        if typeof(bound) == "EnumItem" and bound.EnumType == Enum.KeyCode then
+            AutoguardKey = bound
+        end
+        if input.KeyCode == AutoguardKey then
+            local prevState = (ui.Flags["autoguard"] == true)
+            task.defer(function()
+                if (ui.Flags["autoguard"] == true) == prevState then
+                    local newState = not prevState
+                    ui.Flags["autoguard"] = newState
+                    if autoguardToggle and type(autoguardToggle.Set) == "function" then
+                        pcall(function() autoguardToggle:Set(newState) end)
+                    elseif newState then
+                        chase()
+                    else
+                        if type(env._CHASE_CLEANUP) == "function" then
+                            pcall(env._CHASE_CLEANUP)
+                        end
+                    end
+                end
+            end)
+        end
+    end)
+end
 
 ui.toggle({
     Title="autoguard prediction",
@@ -1352,7 +1427,9 @@ local function CreateKeybindsList()
         table.insert(entries, "menu [" .. (ui.ToggleKey and ui.ToggleKey.Name or "Insert") .. "]")
         if ui.Flags["autoguard"] then
             local mode = ui.Flags["autoguard-prediction"] and (ui.Flags["autoguard-prediction-mode"] or "intercept") or "off"
-            table.insert(entries, "autoguard [" .. mode .. "]")
+            local bind = ui.Flags["autoguard-bind"]
+            local keyName = (typeof(bind) == "EnumItem" and bind.Name) or "Q"
+            table.insert(entries, "autoguard [" .. keyName .. " | " .. mode .. "]")
         end
         if ui.Flags["bigfoot"] then
             local reach = ui.Flags["bigfoot-reach"] or 2.1

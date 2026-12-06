@@ -1234,7 +1234,7 @@ function ui.create(title, size)
 
     local choice = math.random(1, 3)
 
-    if getAsset and isfile and isfile(mp3) and isfile(jaydesmp3) then
+    if getAsset and isfile and isfile(mp3) and isfile(jaydesmp3) and isfile(cartiermp3) then
         if choice == 1 then
             music.SoundId = getAsset(mp3)
         end
