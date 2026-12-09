@@ -1246,7 +1246,7 @@ function ui.create(title, size)
 		end
     end
 
-    music:play()
+    music:Play()
     ui.intro(5)
 	return ui.Window(title or "tickrate.wip", size or Vector2.new(530, 445))
 end
