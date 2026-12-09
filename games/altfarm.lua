@@ -81,24 +81,28 @@ local function queuePersistence()
 	end
 end
 
-local Window = ui.Window("park server finder", UDim2.new(0, 540, 0, 420))
-Window.Watermark(string.format("place: %d | job: %s", game.PlaceId, string.sub(game.JobId, 1, 8)))
+local window = ui.create("tickrate.wip", Vector2.new(530, 445))
+ui.watermark("tickrate.wip | private")
+ui.notify("Normal", "welcome to tickrate.wip", 5)
+ui.ToggleKey = Enum.KeyCode.Insert
 
-local MainTab = Window:Tab("server", { "finder", "alt sync" })
+local serverTab = ui.tab("server", { "finder", "alt sync" })
+local menuTab = ui.tab("menu", { "general" })
 
-local ScanSec = MainTab:Section("scanner", "Left", "finder")
-local FilterSec = MainTab:Section("filters & guards", "Right", "finder")
-local SyncSec = MainTab:Section("alt sync", "Left", "alt sync")
-local PersistSec = MainTab:Section("persistence", "Right", "alt sync")
+local ScanSec = serverTab:Section("scanner", "Left", "finder")
+local FilterSec = serverTab:Section("filters", "Right", "finder")
+local SyncSec = serverTab:Section("alt sync", "Left", "alt sync")
+local PersistSec = serverTab:Section("persistence", "Right", "alt sync")
+local MenuSec = menuTab:Section("menu", "Left", "general")
 
 local StatusLabel = ScanSec:Label({ Title = "status: ready" })
 local BestLabel = ScanSec:Label({ Title = "best: none" })
-local PlayerCountLabel = ScanSec:Label({ Title = string.format("current players: %d", #Players:GetPlayers()) })
+local PlayerCountLabel = ScanSec:Label({ Title = string.format("players: %d", #Players:GetPlayers()) })
 
 local function setStatus(msg, notifType)
 	StatusLabel:Set("status: " .. msg)
 	if notifType then
-		Window.SendNotification(notifType, msg, 3.5)
+		ui.notify(notifType, msg, 3.5)
 	end
 end
 
@@ -251,7 +255,7 @@ local function runFinder(autoJoin)
 
 		local best = servers[1]
 		BestLabel:Set(string.format("best: %d/%d (%dms)", best.playing, best.maxPlayers, best.ping))
-		setStatus(string.format("found %d servers", #servers), "Info")
+		setStatus(string.format("found %d servers", #servers), "Normal")
 
 		if autoJoin then
 			for i, srv in ipairs(servers) do
@@ -273,7 +277,7 @@ end
 
 ScanSec:Textbox({
 	Title = "target placeid",
-	Flag = "TargetPlaceId",
+	Flag = "target-placeid",
 	Default = tostring(game.PlaceId),
 	Placeholder = "enter park placeid...",
 	Callback = function(val)
@@ -316,7 +320,7 @@ ScanSec:Button({
 
 FilterSec:Slider({
 	Title = "min players",
-	Flag = "MinPlayers",
+	Flag = "min-players",
 	Min = 0,
 	Max = 20,
 	Default = State.MinPlayers,
@@ -328,7 +332,7 @@ FilterSec:Slider({
 
 FilterSec:Slider({
 	Title = "max players",
-	Flag = "MaxPlayers",
+	Flag = "max-players",
 	Min = 1,
 	Max = 30,
 	Default = State.MaxPlayers,
@@ -340,7 +344,7 @@ FilterSec:Slider({
 
 FilterSec:Slider({
 	Title = "max ping",
-	Flag = "MaxPing",
+	Flag = "max-ping",
 	Min = 50,
 	Max = 500,
 	Default = State.MaxPing,
@@ -353,7 +357,7 @@ FilterSec:Slider({
 
 FilterSec:Slider({
 	Title = "max pages",
-	Flag = "MaxPages",
+	Flag = "max-pages",
 	Min = 1,
 	Max = 20,
 	Default = State.MaxPages,
@@ -365,7 +369,7 @@ FilterSec:Slider({
 
 FilterSec:Toggle({
 	Title = "exclude current server",
-	Flag = "ExcludeCurrent",
+	Flag = "exclude-current",
 	Default = State.ExcludeCurrent,
 	Callback = function(v)
 		State.ExcludeCurrent = v
@@ -374,7 +378,7 @@ FilterSec:Toggle({
 
 FilterSec:Toggle({
 	Title = "anti-afk",
-	Flag = "AntiAFK",
+	Flag = "anti-afk",
 	Default = State.AntiAFK,
 	Callback = function(v)
 		State.AntiAFK = v
@@ -383,7 +387,7 @@ FilterSec:Toggle({
 
 FilterSec:Toggle({
 	Title = "auto re-hop on pop spike",
-	Flag = "AutoRehop",
+	Flag = "auto-rehop",
 	Default = State.AutoRehop,
 	Callback = function(v)
 		State.AutoRehop = v
@@ -392,7 +396,7 @@ FilterSec:Toggle({
 
 FilterSec:Slider({
 	Title = "re-hop player threshold",
-	Flag = "RehopThreshold",
+	Flag = "rehop-threshold",
 	Min = 2,
 	Max = 30,
 	Default = State.RehopThreshold,
@@ -402,15 +406,15 @@ FilterSec:Slider({
 	end,
 })
 
-SyncSec:Label({ Title = "jobid: " .. game.JobId })
+SyncSec:Label({ Title = "jobid: " .. string.sub(game.JobId, 1, 18) .. "..." })
 
 SyncSec:Button({
 	Title = "copy current jobid",
 	Callback = function()
 		if copyText(game.JobId) then
-			Window.SendNotification("Info", "copied current jobid", 2.5)
+			ui.notify("Normal", "copied current jobid", 2.5)
 		else
-			Window.SendNotification("Warning", "clipboard unavailable", 2.5)
+			ui.notify("Warning", "clipboard unavailable", 2.5)
 		end
 	end,
 })
@@ -420,16 +424,16 @@ SyncSec:Button({
 	Callback = function()
 		local link = string.format("roblox://experiences/start?placeId=%d&gameInstanceId=%s", game.PlaceId, game.JobId)
 		if copyText(link) then
-			Window.SendNotification("Info", "copied join link", 2.5)
+			ui.notify("Normal", "copied join link", 2.5)
 		else
-			Window.SendNotification("Warning", "clipboard unavailable", 2.5)
+			ui.notify("Warning", "clipboard unavailable", 2.5)
 		end
 	end,
 })
 
 SyncSec:Textbox({
 	Title = "target jobid",
-	Flag = "TargetJobId",
+	Flag = "target-jobid",
 	Default = "",
 	Placeholder = "paste alt jobid...",
 	Callback = function(val)
@@ -441,7 +445,7 @@ SyncSec:Button({
 	Title = "join target jobid",
 	Callback = function()
 		if State.TargetJobId == "" then
-			Window.SendNotification("Warning", "enter a jobid first", 2.5)
+			ui.notify("Warning", "enter a jobid first", 2.5)
 			return
 		end
 		task.spawn(function()
@@ -455,7 +459,7 @@ SyncSec:Button({
 
 PersistSec:Toggle({
 	Title = "queue on teleport",
-	Flag = "QueueOnTeleport",
+	Flag = "queue-on-teleport",
 	Default = State.QueueOnTeleport,
 	Callback = function(v)
 		State.QueueOnTeleport = v
@@ -464,11 +468,41 @@ PersistSec:Toggle({
 
 PersistSec:Textbox({
 	Title = "script url (for queue)",
-	Flag = "QueueScriptUrl",
+	Flag = "queue-script-url",
 	Default = "",
 	Placeholder = "https://.../park_finder_ui.lua",
 	Callback = function(val)
 		State.QueueScriptUrl = val
+	end,
+})
+
+local menubind
+menubind = MenuSec:Label({
+	Title = "menu toggle: " .. ui.ToggleKey.Name,
+}):Keybind({
+	Title = "menu toggle",
+	Flag = "menu-toggle-bind",
+	Default = ui.ToggleKey,
+	Callback = function(menukey)
+		if menukey.EnumType == Enum.KeyCode then
+			task.defer(function()
+				ui.ToggleKey = menukey
+				menubind:Set("menu toggle: " .. ui.ToggleKey.Name)
+			end)
+		end
+	end,
+})
+
+MenuSec:Toggle({
+	Title = "watermark",
+	Flag = "watermark-toggle",
+	Default = true,
+	Callback = function(enabled)
+		if enabled then
+			ui.watermark("tickrate.wip | private")
+		else
+			ui.watermark(false)
+		end
 	end,
 })
 
@@ -481,7 +515,7 @@ end)
 
 local function checkPopulationSpike()
 	local count = #Players:GetPlayers()
-	PlayerCountLabel:Set(string.format("current players: %d", count))
+	PlayerCountLabel:Set(string.format("players: %d", count))
 	if State.AutoRehop and not State.Busy and not State.RehopCooldown then
 		if count >= State.RehopThreshold then
 			State.RehopCooldown = true
@@ -500,8 +534,6 @@ end)
 
 Players.PlayerRemoving:Connect(function()
 	task.defer(function()
-		PlayerCountLabel:Set(string.format("current players: %d", #Players:GetPlayers()))
+		PlayerCountLabel:Set(string.format("players: %d", #Players:GetPlayers()))
 	end)
 end)
-
-Window:AddSettingsTab()
