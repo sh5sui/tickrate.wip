@@ -1201,54 +1201,40 @@ local function EnsureActiveSection()
 end
 
 function ui.create(title, size)
-    local mp3 = "i-rot-che.mp3"
-    local mp3url = "https://raw.githubusercontent.com/sh5sui/tickrate.wip/main/i-rot-che.mp3"
-    local jaydesmp3 = "who-can-i-trust-jaydes.mp3"
-    local jaydesmp3url = "https://raw.githubusercontent.com/sh5sui/tickrate.wip/main/who-can-i-trust-jaydes.mp3"
-	local cartiermp3 = "dusk-till-dawn.mp3"
-	local cartiermp3url = "https://raw.githubusercontent.com/sh5sui/tickrate.wip/main/dusk-till-dawn.mp3"
+    local tracks = {
+        { file = "i-rot-che.mp3", url = "https://raw.githubusercontent.com/sh5sui/tickrate.wip/main/i-rot-che.mp3" },
+        { file = "who-can-i-trust-jaydes.mp3", url = "https://raw.githubusercontent.com/sh5sui/tickrate.wip/main/who-can-i-trust-jaydes.mp3" },
+        { file = "dusk-till-dawn.mp3", url = "https://raw.githubusercontent.com/sh5sui/tickrate.wip/main/dusk-till-dawn.mp3" }
+    }
 
-    if isfile and writefile and not isfile(mp3) then
-        pcall(function ()
-                writefile(mp3, game:HttpGet(mp3url))
-        end)
-    end
+    local chosen = tracks[math.random(1, #tracks)]
 
-    if isfile and writefile and not isfile(jaydesmp3) then
+    if getAsset and isfile and writefile then
         pcall(function()
-                writefile(jaydesmp3, game:HttpGet(jaydesmp3url))
+            if not isfile(chosen.file) then
+                writefile(chosen.file, game:HttpGet(chosen.url))
+            end
         end)
-    end
 
-    if isfile and writefile and not isfile(cartiermp3) then
-        pcall(function ()
-                writefile(mp3, game:HttpGet(cartiermp3url))
-        end)
-    end
-
-    local music = Instance.new("Sound")
-    music.Name = "tickrate.cc"
-    music.Volume = 1
-    music.Looped = false
-    music.Parent = soundservice
-
-    local choice = math.random(1, 3)
-
-    if getAsset and isfile and isfile(mp3) and isfile(jaydesmp3) and isfile(cartiermp3) then
-        if choice == 1 then
-            music.SoundId = getAsset(mp3)
+        if isfile(chosen.file) then
+            local ok, assetId = pcall(getAsset, chosen.file)
+            if ok and assetId then
+                local music = Instance.new("Sound")
+                music.Name = "tickrate.cc"
+                music.Volume = 1
+                music.Looped = false
+                music.SoundId = assetId
+                music.Parent = soundservice
+                music.Ended:Connect(function()
+                    music:Destroy()
+                end)
+                music:Play()
+            end
         end
-        if choice == 2 then
-            music.SoundId=getAsset(jaydesmp3)
-        end
-		if choice == 3 then
-			music.SoundId=getAsset(cartiermp3)
-		end
     end
 
-    music:Play()
     ui.intro(5)
-	return ui.Window(title or "tickrate.wip", size or Vector2.new(530, 445))
+    return ui.Window(title or "tickrate.wip", size or Vector2.new(530, 445))
 end
 
 function ui.watermark(text)

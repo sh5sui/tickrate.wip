@@ -1,5 +1,5 @@
 local Lighting = game:GetService("Lighting")
-local ui = loadstring(game:HttpGet("https://raw.githubusercontent.com/sh5sui/tickrate.wip/refs/heads/main/uisrc.lua?t=" .. os.time()))()
+local ui = loadstring(game:HttpGet("https://raw.githubusercontent.com/sh5sui/tickrate.wip-pub-/refs/heads/main/uisrc.lua?t=" .. os.time()))()
 local players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 
